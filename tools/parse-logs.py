@@ -25,7 +25,7 @@ CACHE_RE = re.compile(r"cSTATS mvcache (FRESH|STALE)")
 CAP_RE = re.compile(r"^cap (\d+) PS ([0-9A-Fa-f]+) (.*)")
 CAPCS_RE = re.compile(r"^capCS (\d+) CS ([0-9A-Fa-f]+) (.*)")
 AUDIT_RE = re.compile(r"AUDIT (\S+)")
-INTERESTING = ("DaysGone", "cDLSS", "cSTATS", "cSCAN", "cVIEW", "AUDIT", "capCS", "FULL")
+INTERESTING = ("DaysGone", "cDLSS", "cSTATS", "cSCAN", "cVIEW", "AUDIT", "capCS", "FULL", "DLSSCHK")
 FULL_RE = re.compile(
     r"FULL full (\d+) build=(\S+) draws=(\d+) frozen=(\d+)"
     r" slot_att/slot_runs/slot_resets=(\d+)/(\d+)/(\d+)"
@@ -46,6 +46,16 @@ FULLAGG_RE = re.compile(
     r" rot_mean=([-\d.]+) rot_max=([-\d.]+) resets=(\d+) projrej=(\d+)"
     r" cfg=(\d+)\.(\d+)\.(\d+)\.(\d+)"
 )
+DLSSCHK_RE = re.compile(
+    r"DLSSCHK result=(\w+) pass=(\d+) fail=(\d+) skip=(\d+) presents=(\d+)"
+    r" attempts=(\d+) runs=(\d+) resets=(\d+) sr_dlss=(\d+) sr_other=(\d+)"
+    r" draw_ok=(\d+) draw_fail=(\d+) failcap=(\d+) failrtv=(\d+) faildraw=(\d+)"
+    r" mv_real=(\d+) mv_zero=(\d+) jit_chg=(\d+) jit_nz=(\d+)"
+    r" depth_ok=(\d+) depth_mismatch=(\d+) colorchg=(\d+)"
+    r" mad=([-\d.eE+]+) in_mean=([-\d.eE+]+) out_mean=([-\d.eE+]+)"
+    r" nonfinite=(\d+) sampled=(\d+)"
+)
+DLSSCHK_CHECK_RE = re.compile(r"DLSSCHK check name=(\S+) status=(\S+)")
 
 
 def warn(msg):
@@ -217,6 +227,85 @@ def parse_fullagg(lines):
     return aggs
 
 
+def parse_dlsschk(lines):
+    """Parse DaysGone DLSSCHK result lines (+ preceding per-check lines).
+
+    Reads ReShade.log only (the mirror runs in all configs; full.log would
+    duplicate the same lines in TEST/DEVELOPMENT builds). Checks logged
+    before a result belong to that result's window.
+    """
+    rows = []
+    pending = []
+    for ln in lines:
+        cm = DLSSCHK_CHECK_RE.search(ln)
+        if cm:
+            pending.append((cm.group(1), cm.group(2)))
+        m = DLSSCHK_RE.search(ln)
+        if not m:
+            continue
+        rows.append({
+            "result": m.group(1),
+            "pass": int(m.group(2)), "fail": int(m.group(3)), "skip": int(m.group(4)),
+            "presents": int(m.group(5)), "attempts": int(m.group(6)),
+            "runs": int(m.group(7)), "resets": int(m.group(8)),
+            "sr_dlss": int(m.group(9)), "sr_other": int(m.group(10)),
+            "draw_ok": int(m.group(11)), "draw_fail": int(m.group(12)),
+            "failcap": int(m.group(13)), "failrtv": int(m.group(14)),
+            "faildraw": int(m.group(15)),
+            "mv_real": int(m.group(16)), "mv_zero": int(m.group(17)),
+            "jit_chg": int(m.group(18)), "jit_nz": int(m.group(19)),
+            "depth_ok": int(m.group(20)), "depth_mismatch": int(m.group(21)),
+            "colorchg": int(m.group(22)),
+            "mad": float(m.group(23)), "in_mean": float(m.group(24)),
+            "out_mean": float(m.group(25)), "nonfinite": int(m.group(26)),
+            "sampled": int(m.group(27)),
+            "checks": pending,
+            "raw": ln.strip(),
+        })
+        pending = []
+    return rows
+
+
+def dlsschk_verdicts(rows):
+    """Human verdict from the latest DLSSCHK proof window."""
+    out = []
+    if not rows:
+        return ["no DLSSCHK lines: arm Tools > VERIFY DLSS 100% in-game, "
+                "play in gameplay for the window, then re-run this parser "
+                "on the new ReShade.log."]
+    last = rows[-1]
+    failing = [n for (n, s) in last["checks"] if s == "FAIL"]
+    skipped = [n for (n, s) in last["checks"] if s == "SKIP"]
+    if last["fail"] == 0:
+        out.append(
+            "DLSSCHK VERDICT: PASS (100%%) - latest window proves DLSS evaluated: "
+            "sr_type=DLSS on %d Draws (other=%d), Draw ok=%d fail=%d, copied runs=%d/%d attempts, "
+            "fallbacks cap/rtv/draw=%d/%d/%d, resets=%d, MV real/zero=%d/%d, "
+            "output-vs-input mad=%.6g (sampled=%d, nonfinite=%d) - NGX output "
+            "differs from its input, so this is not a copy/native fallback."
+            % (last["sr_dlss"], last["sr_other"], last["draw_ok"], last["draw_fail"],
+               last["runs"], last["attempts"], last["failcap"], last["failrtv"],
+               last["faildraw"], last["resets"], last["mv_real"], last["mv_zero"],
+               last["mad"], last["sampled"], last["nonfinite"]))
+    else:
+        out.append(
+            "DLSSCHK VERDICT: FAIL - passing is not proven. Failing checks: %s "
+            "(pass=%d fail=%d skip=%d, presents=%d attempts=%d runs=%d). "
+            "Fix those feeds (see the DaysGone DLSSCHK check lines), then re-arm VERIFY."
+            % (", ".join(failing) if failing else "(none named in checks)",
+               last["pass"], last["fail"], last["skip"], last["presents"],
+               last["attempts"], last["runs"]))
+    if skipped:
+        out.append("DLSSCHK skipped (not counted as proof): %s." % ", ".join(skipped))
+    if last["sr_other"] > 0:
+        out.append("sr_type was NOT DLSS on %d Draws in the window - set Super Resolution=DLSS in the Luma menu." % last["sr_other"])
+    if last["sampled"] and last["mad"] <= 1e-4:
+        out.append("output is (near) bit-identical to input (mad=%.6g): copy path - NGX did not evaluate." % last["mad"])
+    if last["attempts"] == 0:
+        out.append("slot never fired in the window (attempts=0): arm in real gameplay, not menus/shines.")
+    return out
+
+
 def fullagg_verdicts(aggs, rows):
     """Verdicts from FULLAGG windows + new-field walk: biased-jitter /
     wrong-view-zone / history-nuke (+ rot coincidence)."""
@@ -331,6 +420,7 @@ def main(argv=None):
     means = parse_means(rlines + flines)
     full_rows = parse_full(rlines + fulines)
     full_aggs = parse_fullagg(rlines + fulines)
+    dlsschk_rows = parse_dlsschk(rlines)
 
     print("== slot table (hash, count, 1/frame?) ==")
     if not slots:
@@ -411,6 +501,21 @@ def main(argv=None):
                 a["cfg"][0], a["cfg"][1], a["cfg"][2], a["cfg"][3]))
         print("== FULLAGG verdicts ==")
         for v in fullagg_verdicts(full_aggs, full_rows):
+            print("  - " + v)
+    print("== DLSSCHK proof windows (%d) ==" % len(dlsschk_rows))
+    if not dlsschk_rows:
+        print("  (none - in game: Tools > VERIFY DLSS 100%, then play the window)")
+    else:
+        for r in dlsschk_rows[-3:]:
+            print("  result=%s pass=%d fail=%d skip=%d presents=%d attempts=%d runs=%d resets=%d sr=%d/%d draw=%d/%d fb=%d/%d/%d mv=%d/%d jit=%d/%d depth=%d/%d colorchg=%d mad=%.6g in=%.6g out=%.6g nonfinite=%d sampled=%d" % (
+                r["result"], r["pass"], r["fail"], r["skip"], r["presents"],
+                r["attempts"], r["runs"], r["resets"], r["sr_dlss"], r["sr_other"],
+                r["draw_ok"], r["draw_fail"], r["failcap"], r["failrtv"], r["faildraw"],
+                r["mv_real"], r["mv_zero"], r["jit_chg"], r["jit_nz"],
+                r["depth_ok"], r["depth_mismatch"], r["colorchg"],
+                r["mad"], r["in_mean"], r["out_mean"], r["nonfinite"], r["sampled"]))
+        print("== DLSSCHK verdicts ==")
+        for v in dlsschk_verdicts(dlsschk_rows):
             print("  - " + v)
     print("== decode verdict hints ==")
     for v in verdicts(fds, cache, means):

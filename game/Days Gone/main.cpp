@@ -34,7 +34,7 @@
 #define DG_HOTKEY_DLSS VK_F9
 #define DG_HOTKEY_TRACE VK_F10
 
-static const char* DG_BUILD_ID = "m55-2026-10-05-smallgates-viewfix-fulltrace-apifix2-zoomfix-viewscale-viewpick-perfcap-templog-crashfix-pics-allpasses-fullbundle-mvsrc-blitguard-bundlehang-shakediag-projhold-fullscale-hotkeys-viewfilter-depthfilter-mvscale2x-hybrid-menuclean-mvraw-tracefix-cleanup-resfix-deep1-m7stub-trace1200-fov688-realfix-claudefix-depthangle-claude2-m7viewretire-dhfix-drejcount-drejdim-clobber";
+static const char* DG_BUILD_ID = "m55-2026-10-05-smallgates-viewfix-fulltrace-apifix2-zoomfix-viewscale-viewpick-perfcap-templog-crashfix-pics-allpasses-fullbundle-mvsrc-blitguard-bundlehang-shakediag-projhold-fullscale-hotkeys-viewfilter-depthfilter-mvscale2x-hybrid-menuclean-mvraw-tracefix-cleanup-resfix-deep1-m7stub-trace1200-fov688-realfix-claudefix-depthangle-claude2-m7viewretire-dhfix-drejcount-drejdim-clobber-dlsschk1";
 
 static std::atomic<uint64_t> g_draws_this_frame{ 0 };
 static std::atomic<uint64_t> g_draws_last_frame{ 0 };
@@ -915,6 +915,39 @@ static std::atomic<uint64_t> g_dlss_resets{ 0 }; // M57: M7 reset counter (M11 h
 static std::atomic<float> g_vert_fov{ 0.688f }; // Deepclean-fov688: default proven ~39.4deg (was 60deg=1.047 slider legacy; menu slider still live 0.4-1.2)
 static std::atomic<bool> g_m7stats{ false }; // M57: one-shot M7 pixel-input signal stats
 
+// DLSSCHK: one-shot 100% proof window. Arms for N presents, then verdicts
+// whether NGX DLSS actually EVALUATED (Draw ok + copied to u0, sr_type is
+// DLSS at the Draw site, zero capture/rtv/Draw fallbacks, stable resets,
+// real MVs, live jitter, depth dims, fresh color, NGX output differs from
+// its input) -- not a native-TAA/copy/sharpen fallback that merely looks
+// alive in the counters. Live chk counters tap every M11 Draw (relaxed,
+// log-only); arm/eval snapshots delta them over the window.
+static std::atomic<int> g_dlsschk_left{ 0 };
+static std::atomic<bool> g_dlsschk_active{ false };
+static std::atomic<int> g_dlsschk_n{ 120 };
+static std::atomic<uint64_t> g_chk_sr_dlss{ 0 }, g_chk_sr_other{ 0 };
+static std::atomic<uint64_t> g_chk_draw_ok{ 0 }, g_chk_draw_fail{ 0 };
+static std::atomic<uint64_t> g_chk_jit_change{ 0 }, g_chk_jit_nonzero{ 0 };
+static std::atomic<uint64_t> g_chk_depth_ok{ 0 }, g_chk_depth_mismatch{ 0 };
+static std::atomic<uint64_t> g_chk_color_changes{ 0 };
+static std::atomic<uint64_t> g_chk_prev_color{ 0 };
+static std::atomic<float> g_chk_prev_jx{ 0.0f }, g_chk_prev_jy{ 0.0f };
+static std::atomic<bool> g_chk_jit_seen{ false };
+static char g_chk_last_sr[16] = {};
+// Arm-time snapshots (plain: arm in ImGui, eval in OnPresent, same thread).
+static uint64_t g_chk_snap_present = 0, g_chk_snap_att = 0, g_chk_snap_runs = 0;
+static uint64_t g_chk_snap_resets = 0, g_chk_snap_mvreal = 0, g_chk_snap_mvzero = 0;
+static uint64_t g_chk_snap_failcap = 0, g_chk_snap_failrtv = 0, g_chk_snap_faildraw = 0;
+static uint64_t g_chk_snap_sr_dlss = 0, g_chk_snap_sr_other = 0, g_chk_snap_dok = 0;
+static uint64_t g_chk_snap_dfail = 0, g_chk_snap_jchg = 0, g_chk_snap_jnz = 0;
+static uint64_t g_chk_snap_depthok = 0, g_chk_snap_depthmis = 0, g_chk_snap_cchg = 0;
+// Private input/output pair captured on the last feeds of the window
+// (SnapshotRes copies on the draw thread; the eval maps them once).
+static ComPtr<ID3D11Texture2D> g_chk_color_tex, g_chk_out_tex;
+// Last verdict for the Live Diagnostics overlay (written at eval).
+static char g_dlsschk_verdict[256] = "DLSSCHK: not run yet (Tools > VERIFY DLSS 100%)";
+static int g_dlsschk_pass = 0, g_dlsschk_fail = 0, g_dlsschk_skip = 0;
+
 // M15/M30: MV scale is 1.0 pass-through, always (upstream parity -- the MV
 // texture already holds zero-centered pixels; NVIDIA guide: "1.0 if motion
 // vectors do not need to be scaled"). Legacy modes 1 (0.5*res double-scale),
@@ -1206,6 +1239,256 @@ static void LogAuditFeed(const char* path, ID3D11Resource* color, ID3D11Resource
       fdb, dsrc, (unsigned long long)WriterFrame(depth), ddh,
       fmb, (unsigned long long)WriterFrame(mv), dmh, (int)ok);
    reshade::log::message(reshade::log::level::info, fl);
+}
+
+// DLSSCHK: mirror every line to ReShade.log (all configs) + full.log file
+// in TEST/DEVELOPMENT (AppendFullLogLine, forward-declared at file top).
+static void DlssChkLog(const char* line)
+{
+   reshade::log::message(reshade::log::level::info, line);
+#if TEST || DEVELOPMENT
+   AppendFullLogLine(g_marker_module, line);
+#endif
+}
+static uint64_t DlssChkDelta(uint64_t cur, uint64_t snap)
+{
+   return (cur >= snap) ? (cur - snap) : cur;
+}
+// DLSSCHK output proof: sample the captured input/output pair (<=4096
+// texels, RGBA16F only). mad==0 means output is bit-identical to input =
+// a copy path, NGX never evaluated. Upscale dims / other formats SKIP
+// honestly (the Draw-return counters still prove evaluation there).
+static bool SampleChkDiff(ID3D11Device* dev, double* in_mean, double* out_mean,
+   double* mad, uint64_t* nonfinite, char* reason, size_t rn)
+{
+   *in_mean = 0.0; *out_mean = 0.0; *mad = 0.0; *nonfinite = 0;
+   auto fail = [&](const char* r) -> bool { snprintf(reason, rn, "%s", r ? r : "?"); return false; };
+   if (!dev)
+      return fail("no-device");
+   if (!g_chk_color_tex || !g_chk_out_tex)
+      return fail("no-snap");
+   D3D11_TEXTURE2D_DESC dc = {}, dpo = {};
+   g_chk_color_tex->GetDesc(&dc);
+   g_chk_out_tex->GetDesc(&dpo);
+   if (dc.Width != dpo.Width || dc.Height != dpo.Height)
+      return fail("upscale-dims-differ");
+   if (dc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT || dpo.Format != DXGI_FORMAT_R16G16B16A16_FLOAT)
+      return fail("fmt-not-rgba16f");
+   if (dc.Width == 0 || dc.Height == 0)
+      return fail("bad-dims");
+   ID3D11DeviceContext* ctx = nullptr;
+   dev->GetImmediateContext(&ctx);
+   if (!ctx)
+      return fail("no-context");
+   auto stage = [&](ID3D11Texture2D* src, const D3D11_TEXTURE2D_DESC& d,
+      ComPtr<ID3D11Texture2D>& st, D3D11_MAPPED_SUBRESOURCE& m) -> bool {
+      D3D11_TEXTURE2D_DESC sd = d;
+      sd.Usage = D3D11_USAGE_STAGING;
+      sd.BindFlags = 0;
+      sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      sd.MiscFlags = 0;
+      sd.MipLevels = 1;
+      sd.ArraySize = 1;
+      if (FAILED(dev->CreateTexture2D(&sd, nullptr, st.put())) || !st)
+         return false;
+      ctx->CopySubresourceRegion(st.get(), 0, 0, 0, 0, src, 0, nullptr);
+      return SUCCEEDED(ctx->Map(st.get(), 0, D3D11_MAP_READ, 0, &m)) && m.pData != nullptr;
+   };
+   ComPtr<ID3D11Texture2D> sin, sout;
+   D3D11_MAPPED_SUBRESOURCE mi = {}, mo = {};
+   if (!stage(g_chk_color_tex.get(), dc, sin, mi) || !stage(g_chk_out_tex.get(), dpo, sout, mo))
+   {
+      if (sin && mi.pData) ctx->Unmap(sin.get(), 0);
+      if (sout && mo.pData) ctx->Unmap(sout.get(), 0);
+      ctx->Release();
+      return fail("stage-fail");
+   }
+   uint64_t total = (uint64_t)dc.Width * dc.Height;
+   uint64_t step = (total / 4096) + 1;
+   double s_in = 0.0, s_out = 0.0, s_diff = 0.0;
+   uint64_t n = 0;
+   for (uint64_t i = 0; i < total; i += step)
+   {
+      uint32_t x = (uint32_t)(i % dc.Width), y = (uint32_t)(i / dc.Width);
+      const uint16_t* pin = (const uint16_t*)((const uint8_t*)mi.pData + (size_t)y * mi.RowPitch) + (size_t)x * 4;
+      const uint16_t* pout = (const uint16_t*)((const uint8_t*)mo.pData + (size_t)y * mo.RowPitch) + (size_t)x * 4;
+      for (int c = 0; c < 3; c++)
+      {
+         double vi = (double)HalfToFloat(pin[c]);
+         double vo = (double)HalfToFloat(pout[c]);
+         if (!std::isfinite(vi) || !std::isfinite(vo))
+         {
+            (*nonfinite)++;
+            continue;
+         }
+         s_in += vi;
+         s_out += vo;
+         double dd = vi - vo;
+         s_diff += (dd < 0.0) ? -dd : dd;
+      }
+      n++;
+   }
+   ctx->Unmap(sin.get(), 0);
+   ctx->Unmap(sout.get(), 0);
+   ctx->Release();
+   if (n == 0)
+      return fail("no-samples");
+   double denom = 3.0 * (double)n;
+   *in_mean = s_in / denom;
+   *out_mean = s_out / denom;
+   *mad = s_diff / denom;
+   snprintf(reason, rn, "sampled=%llux%u", (unsigned long long)step, 4096u);
+   return true;
+}
+// DLSSCHK arm: snapshot every proof counter, then count down in OnPresent.
+static void ArmDlssChk(int n, const char* sr_now)
+{
+   if (n < 30) n = 30;
+   if (n > 600) n = 600;
+   if (g_dlsschk_active.load(std::memory_order_relaxed))
+   {
+      char rb[160] = {};
+      snprintf(rb, sizeof(rb), "DaysGone DLSSCHK arm refused already-running left=%d",
+         g_dlsschk_left.load(std::memory_order_relaxed));
+      DlssChkLog(rb);
+      return;
+   }
+   g_chk_snap_present = g_hist_frame.load(std::memory_order_relaxed);
+   g_chk_snap_att = g_cdlss_attempts.load(std::memory_order_relaxed);
+   g_chk_snap_runs = g_cdlss_runs.load(std::memory_order_relaxed);
+   g_chk_snap_resets = g_cdlss_resets.load(std::memory_order_relaxed);
+   g_chk_snap_mvreal = g_cmv_frames_real.load(std::memory_order_relaxed);
+   g_chk_snap_mvzero = g_cmv_frames_zero.load(std::memory_order_relaxed);
+   g_chk_snap_failcap = g_cfail_capture.load(std::memory_order_relaxed);
+   g_chk_snap_failrtv = g_cfail_rtv.load(std::memory_order_relaxed);
+   g_chk_snap_faildraw = g_cfail_draw.load(std::memory_order_relaxed);
+   g_chk_snap_sr_dlss = g_chk_sr_dlss.load(std::memory_order_relaxed);
+   g_chk_snap_sr_other = g_chk_sr_other.load(std::memory_order_relaxed);
+   g_chk_snap_dok = g_chk_draw_ok.load(std::memory_order_relaxed);
+   g_chk_snap_dfail = g_chk_draw_fail.load(std::memory_order_relaxed);
+   g_chk_snap_jchg = g_chk_jit_change.load(std::memory_order_relaxed);
+   g_chk_snap_jnz = g_chk_jit_nonzero.load(std::memory_order_relaxed);
+   g_chk_snap_depthok = g_chk_depth_ok.load(std::memory_order_relaxed);
+   g_chk_snap_depthmis = g_chk_depth_mismatch.load(std::memory_order_relaxed);
+   g_chk_snap_cchg = g_chk_color_changes.load(std::memory_order_relaxed);
+   g_chk_color_tex.reset();
+   g_chk_out_tex.reset();
+   g_dlsschk_pass = g_dlsschk_fail = g_dlsschk_skip = 0;
+   snprintf(g_dlsschk_verdict, sizeof(g_dlsschk_verdict),
+      "DLSSCHK: RUNNING (%d presents, play in gameplay and pan slowly)", n);
+   g_dlsschk_left.store(n, std::memory_order_relaxed);
+   g_dlsschk_active.store(true, std::memory_order_relaxed);
+   char b[384] = {};
+   snprintf(b, sizeof(b), "DaysGone DLSSCHK arm target=%d present=%llu build=%s sr=%s",
+      n, (unsigned long long)g_chk_snap_present, DG_BUILD_ID, sr_now ? sr_now : "?");
+   DlssChkLog(b);
+}
+// DLSSCHK eval: one verdict line per check + one summary result line.
+// PASS (100%) requires zero FAILs; SKIP is only honest non-evidence
+// (jitter feed off / output-diff not sampleable on this path).
+static void EvalDlssChk(ID3D11Device* dev)
+{
+   uint64_t presents_d = DlssChkDelta(g_hist_frame.load(std::memory_order_relaxed), g_chk_snap_present);
+   uint64_t att_d = DlssChkDelta(g_cdlss_attempts.load(std::memory_order_relaxed), g_chk_snap_att);
+   uint64_t runs_d = DlssChkDelta(g_cdlss_runs.load(std::memory_order_relaxed), g_chk_snap_runs);
+   uint64_t resets_d = DlssChkDelta(g_cdlss_resets.load(std::memory_order_relaxed), g_chk_snap_resets);
+   uint64_t mvreal_d = DlssChkDelta(g_cmv_frames_real.load(std::memory_order_relaxed), g_chk_snap_mvreal);
+   uint64_t mvzero_d = DlssChkDelta(g_cmv_frames_zero.load(std::memory_order_relaxed), g_chk_snap_mvzero);
+   uint64_t failcap_d = DlssChkDelta(g_cfail_capture.load(std::memory_order_relaxed), g_chk_snap_failcap);
+   uint64_t failrtv_d = DlssChkDelta(g_cfail_rtv.load(std::memory_order_relaxed), g_chk_snap_failrtv);
+   uint64_t faildraw_d = DlssChkDelta(g_cfail_draw.load(std::memory_order_relaxed), g_chk_snap_faildraw);
+   uint64_t sr_dlss_d = DlssChkDelta(g_chk_sr_dlss.load(std::memory_order_relaxed), g_chk_snap_sr_dlss);
+   uint64_t sr_other_d = DlssChkDelta(g_chk_sr_other.load(std::memory_order_relaxed), g_chk_snap_sr_other);
+   uint64_t dok_d = DlssChkDelta(g_chk_draw_ok.load(std::memory_order_relaxed), g_chk_snap_dok);
+   uint64_t dfail_d = DlssChkDelta(g_chk_draw_fail.load(std::memory_order_relaxed), g_chk_snap_dfail);
+   uint64_t jchg_d = DlssChkDelta(g_chk_jit_change.load(std::memory_order_relaxed), g_chk_snap_jchg);
+   uint64_t jnz_d = DlssChkDelta(g_chk_jit_nonzero.load(std::memory_order_relaxed), g_chk_snap_jnz);
+   uint64_t depthok_d = DlssChkDelta(g_chk_depth_ok.load(std::memory_order_relaxed), g_chk_snap_depthok);
+   uint64_t depthmis_d = DlssChkDelta(g_chk_depth_mismatch.load(std::memory_order_relaxed), g_chk_snap_depthmis);
+   uint64_t cchg_d = DlssChkDelta(g_chk_color_changes.load(std::memory_order_relaxed), g_chk_snap_cchg);
+   double in_mean = 0.0, out_mean = 0.0, mad = 0.0;
+   uint64_t nonfinite = 0;
+   char why[64] = {};
+   bool sampled = SampleChkDiff(dev, &in_mean, &out_mean, &mad, &nonfinite, why, sizeof(why));
+   int pass = 0, failc = 0, skipc = 0;
+   char det[320] = {};
+   auto emit = [&](const char* name, int status) {
+      // status: 1=PASS 0=FAIL -1=SKIP; detail prebuilt in det[].
+      if (status > 0) pass++; else if (status == 0) failc++; else skipc++;
+      char b[512] = {};
+      snprintf(b, sizeof(b), "DaysGone DLSSCHK check name=%s status=%s %s",
+         name, (status > 0) ? "PASS" : (status == 0) ? "FAIL" : "SKIP", det);
+      DlssChkLog(b);
+   };
+   snprintf(det, sizeof(det), "sr_dlss=%llu sr_other=%llu last_sr=%s",
+      (unsigned long long)sr_dlss_d, (unsigned long long)sr_other_d, g_chk_last_sr);
+   emit("sr_type", (sr_other_d == 0 && sr_dlss_d > 0) ? 1 : 0);
+   snprintf(det, sizeof(det), "attempts=%llu presents=%llu", (unsigned long long)att_d, (unsigned long long)presents_d);
+   emit("slot_fired", (att_d > 0) ? 1 : 0);
+   snprintf(det, sizeof(det), "draw_ok=%llu draw_fail=%llu", (unsigned long long)dok_d, (unsigned long long)dfail_d);
+   emit("draw_ok", (dfail_d == 0 && dok_d > 0) ? 1 : 0);
+   snprintf(det, sizeof(det), "runs=%llu attempts=%llu", (unsigned long long)runs_d, (unsigned long long)att_d);
+   emit("runs", (runs_d > 0 && att_d > 0 && runs_d * 100 >= att_d * 90) ? 1 : 0);
+   snprintf(det, sizeof(det), "failcap=%llu failrtv=%llu faildraw=%llu",
+      (unsigned long long)failcap_d, (unsigned long long)failrtv_d, (unsigned long long)faildraw_d);
+   emit("no_fallback", (failcap_d == 0 && failrtv_d == 0 && faildraw_d == 0) ? 1 : 0);
+   snprintf(det, sizeof(det), "resets=%llu", (unsigned long long)resets_d);
+   emit("resets_stable", (resets_d <= 2) ? 1 : 0);
+   {
+      uint64_t mvtot = mvreal_d + mvzero_d;
+      snprintf(det, sizeof(det), "mv_real=%llu mv_zero=%llu", (unsigned long long)mvreal_d, (unsigned long long)mvzero_d);
+      emit("mv_real", (mvtot > 0 && mvreal_d * 100 >= mvtot * 80) ? 1 : 0);
+   }
+   if (!g_cjitter_on.load(std::memory_order_relaxed))
+   {
+      snprintf(det, sizeof(det), "jitter-feed-off jit_chg=%llu jit_nz=%llu", (unsigned long long)jchg_d, (unsigned long long)jnz_d);
+      emit("jitter", -1);
+   }
+   else
+   {
+      snprintf(det, sizeof(det), "jit_chg=%llu jit_nz=%llu", (unsigned long long)jchg_d, (unsigned long long)jnz_d);
+      emit("jitter", (jchg_d > 0 && jnz_d > 0) ? 1 : 0);
+   }
+   snprintf(det, sizeof(det), "depth_ok=%llu depth_mismatch=%llu", (unsigned long long)depthok_d, (unsigned long long)depthmis_d);
+   emit("depth_dims", (depthmis_d == 0 && depthok_d > 0) ? 1 : 0);
+   snprintf(det, sizeof(det), "colorchg=%llu", (unsigned long long)cchg_d);
+   emit("color_fresh", (cchg_d > 0) ? 1 : 0);
+   if (sampled)
+   {
+      snprintf(det, sizeof(det), "mad=%.6g in_mean=%.6g out_mean=%.6g nonfinite=%llu %s",
+         mad, in_mean, out_mean, (unsigned long long)nonfinite, why);
+      emit("output_signal", (nonfinite == 0 && out_mean > 1e-3 && in_mean > 1e-4 && mad > 1e-4) ? 1 : 0);
+   }
+   else
+   {
+      snprintf(det, sizeof(det), "reason=%s", why);
+      emit("output_signal", -1);
+   }
+   snprintf(det, sizeof(det), "attempts=%llu presents=%llu", (unsigned long long)att_d, (unsigned long long)presents_d);
+   emit("coverage", (presents_d > 0 && att_d * 2 >= presents_d) ? 1 : 0);
+   g_dlsschk_pass = pass; g_dlsschk_fail = failc; g_dlsschk_skip = skipc;
+   const char* result = (failc == 0) ? "PASS" : "FAIL";
+   char rb[1024] = {};
+   snprintf(rb, sizeof(rb),
+      "DaysGone DLSSCHK result=%s pass=%d fail=%d skip=%d presents=%llu attempts=%llu runs=%llu resets=%llu sr_dlss=%llu sr_other=%llu draw_ok=%llu draw_fail=%llu failcap=%llu failrtv=%llu mv_real=%llu mv_zero=%llu jit_chg=%llu jit_nz=%llu depth_ok=%llu depth_mismatch=%llu colorchg=%llu mad=%.6g in_mean=%.6g out_mean=%.6g nonfinite=%llu sampled=%d",
+      result, pass, failc, skipc,
+      (unsigned long long)presents_d, (unsigned long long)att_d, (unsigned long long)runs_d,
+      (unsigned long long)resets_d, (unsigned long long)sr_dlss_d, (unsigned long long)sr_other_d,
+      (unsigned long long)dok_d, (unsigned long long)dfail_d,
+      (unsigned long long)failcap_d, (unsigned long long)failrtv_d, (unsigned long long)faildraw_d,
+      (unsigned long long)mvreal_d, (unsigned long long)mvzero_d,
+      (unsigned long long)jchg_d, (unsigned long long)jnz_d,
+      (unsigned long long)depthok_d, (unsigned long long)depthmis_d, (unsigned long long)cchg_d,
+      mad, in_mean, out_mean, (unsigned long long)nonfinite, (int)sampled);
+   DlssChkLog(rb);
+   if (failc == 0)
+      snprintf(g_dlsschk_verdict, sizeof(g_dlsschk_verdict),
+         "DLSSCHK PASS: %d pass, %d fail, %d skip -- DLSS evaluated (runs=%llu, mad=%.4g)",
+         pass, failc, skipc, (unsigned long long)runs_d, mad);
+   else
+      snprintf(g_dlsschk_verdict, sizeof(g_dlsschk_verdict),
+         "DLSSCHK FAIL: %d pass, %d fail, %d skip -- see DaysGone DLSSCHK check lines in ReShade.log",
+         pass, failc, skipc);
 }
 
 // M28: SRV for viewing ANY game resource. Typeless resources (HUD t0,
@@ -3735,6 +4018,49 @@ public:
                          g_clast_pskip.store(g_view_pool_skips.load(std::memory_order_relaxed), std::memory_order_relaxed);
                          g_clast_reset.store(creset ? 1 : 0);
                          g_clast_ok.store(cok ? 1 : 0);
+                         // DLSSCHK taps (log-only live counters, relaxed like
+                         // the snapshot stores above; deltas over the armed
+                         // window are the proof -- see ArmDlssChk/EvalDlssChk).
+                         if (device_data.sr_type == SR::Type::DLSS)
+                            g_chk_sr_dlss.fetch_add(1, std::memory_order_relaxed);
+                         else
+                            g_chk_sr_other.fetch_add(1, std::memory_order_relaxed);
+                         snprintf(g_chk_last_sr, sizeof(g_chk_last_sr), "%s", SrTypeName(device_data.sr_type));
+                         if (cok)
+                            g_chk_draw_ok.fetch_add(1, std::memory_order_relaxed);
+                         else
+                            g_chk_draw_fail.fetch_add(1, std::memory_order_relaxed);
+                         {
+                            float jx = cdraw_data.jitter_x, jy = cdraw_data.jitter_y;
+                            float pjx = g_chk_prev_jx.load(std::memory_order_relaxed);
+                            float pjy = g_chk_prev_jy.load(std::memory_order_relaxed);
+                            float djx = jx - pjx; if (djx < 0.0f) djx = -djx;
+                            float djy = jy - pjy; if (djy < 0.0f) djy = -djy;
+                            if (!g_chk_jit_seen.load(std::memory_order_relaxed) || djx > 1e-6f || djy > 1e-6f)
+                            {
+                               g_chk_prev_jx.store(jx, std::memory_order_relaxed);
+                               g_chk_prev_jy.store(jy, std::memory_order_relaxed);
+                               g_chk_jit_seen.store(true, std::memory_order_relaxed);
+                               g_chk_jit_change.fetch_add(1, std::memory_order_relaxed);
+                            }
+                            float ajx = jx < 0.0f ? -jx : jx;
+                            float ajy = jy < 0.0f ? -jy : jy;
+                            if (ajx > 1e-6f || ajy > 1e-6f)
+                               g_chk_jit_nonzero.fetch_add(1, std::memory_order_relaxed);
+                         }
+                         {
+                            uint32_t ddw = g_clast_ddw.load(std::memory_order_relaxed);
+                            uint32_t ddh = g_clast_ddh.load(std::memory_order_relaxed);
+                            if (crw > 0 && ddw == crw && ddh == crh)
+                               g_chk_depth_ok.fetch_add(1, std::memory_order_relaxed);
+                            else
+                               g_chk_depth_mismatch.fetch_add(1, std::memory_order_relaxed);
+                         }
+                         {
+                            uint64_t ch_h = (uint64_t)c_color.get();
+                            if (ch_h && ch_h != g_chk_prev_color.exchange(ch_h, std::memory_order_relaxed))
+                               g_chk_color_changes.fetch_add(1, std::memory_order_relaxed);
+                         }
                          g_clast_jitx.store(cdraw_data.jitter_x);
                          g_clast_jity.store(cdraw_data.jitter_y);
                          // M57: audit every requested feed (both paths share the sequence).
@@ -3837,7 +4163,18 @@ public:
                               }
                               gd.first_cdlss_frame = false;
                               gd.cdlss_runs++;
-                              g_cdlss_runs.fetch_add(1, std::memory_order_relaxed);
+                               g_cdlss_runs.fetch_add(1, std::memory_order_relaxed);
+                               // DLSSCHK: private input/output pair for the
+                               // output-vs-input diff at eval (snap copies
+                               // only on the window's last feeds; no map
+                               // stall on the draw thread).
+                               if (g_dlsschk_active.load(std::memory_order_relaxed) &&
+                                   g_dlsschk_left.load(std::memory_order_relaxed) <= 3)
+                               {
+                                  ComPtr<ID3D11Resource> t1, t2;
+                                  SnapshotRes(native_device, native_device_context, c_color.get(), g_chk_color_tex, t1);
+                                  SnapshotRes(native_device, native_device_context, gd.tex_dlss_out.get(), g_chk_out_tex, t2);
+                               }
                                if (creset)
                                {
                                   g_cdlss_resets.fetch_add(1, std::memory_order_relaxed);
@@ -4283,6 +4620,17 @@ public:
           if (g_fulltrace_frames_left.fetch_sub(1, std::memory_order_relaxed) <= 1)
              g_fulltrace.store(false, std::memory_order_relaxed);
        }
+       // DLSSCHK: count down the proof window per present; eval once at 0
+       // (one staging map of the captured pair -- see EvalDlssChk).
+       if (g_dlsschk_active.load(std::memory_order_relaxed))
+       {
+          int chk_left = g_dlsschk_left.fetch_sub(1, std::memory_order_relaxed);
+          if (chk_left <= 1)
+          {
+             g_dlsschk_active.store(false, std::memory_order_relaxed);
+             EvalDlssChk(native_device);
+          }
+       }
        // Full bundle: done when every armed sub-path disarmed itself.
        if (g_bundle_active.load(std::memory_order_relaxed) &&
            g_pic_frames_left.load(std::memory_order_relaxed) <= 0 &&
@@ -4562,6 +4910,10 @@ public:
                  (unsigned long long)g_view_rejects.load());
           }
 #endif
+           if (g_dlsschk_active.load(std::memory_order_relaxed))
+              ImGui::Text("DLSSCHK: RUNNING %d presents left (play gameplay, pan slowly)", g_dlsschk_left.load(std::memory_order_relaxed));
+           else
+              ImGui::Text("%s", g_dlsschk_verdict);
        }
 
        ImGui::Separator();
@@ -4844,9 +5196,30 @@ public:
            }
        }
 
-        if (ImGui::CollapsingHeader("Tools (one-shot diagnostics)"))
-        {
-           if (ImGui::Button("Audit DLSS inputs (10 feeds, BOTH paths)"))
+         if (ImGui::CollapsingHeader("Tools (one-shot diagnostics)"))
+         {
+            {
+               int cn = g_dlsschk_n.load(std::memory_order_relaxed);
+               if (ImGui::InputInt("DLSSCHK window presents (30-600)", &cn))
+               {
+                  if (cn < 30) cn = 30;
+                  if (cn > 600) cn = 600;
+                  g_dlsschk_n.store(cn, std::memory_order_relaxed);
+               }
+               if (g_dlsschk_active.load(std::memory_order_relaxed))
+                  ImGui::Text("DLSSCHK RUNNING: %d presents left", g_dlsschk_left.load(std::memory_order_relaxed));
+               else if (ImGui::Button("VERIFY DLSS 100% (NGX proof window)"))
+               {
+#if ENABLE_SR
+                  const char* sr_now = SrTypeName(device_data.sr_type);
+#else
+                  const char* sr_now = "n/a";
+#endif
+                  ArmDlssChk(g_dlsschk_n.load(std::memory_order_relaxed), sr_now);
+               }
+               ImGui::TextWrapped("Counts down N gameplay presents, then proves DLSS evaluated: sr_type=DLSS at Draw, Draw ok + copied runs, zero capture/rtv/Draw fallbacks, stable resets, real MVs, live jitter, depth dims, fresh color, and NGX output differs from its input (not a copy). Verdict: DaysGone DLSSCHK lines in ReShade.log + Live Diagnostics above.");
+            }
+            if (ImGui::Button("Audit DLSS inputs (10 feeds, BOTH paths)"))
            {
               g_audit_seq.store(0, std::memory_order_relaxed);
               g_audit_left.store(10, std::memory_order_relaxed);

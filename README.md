@@ -48,6 +48,20 @@ Open the ReShade/Luma menu (Home). The Days Gone section has:
   color/depth/MV/output — what DLSS actually got), `Viewer channel`
   (R/G/B/A/ALL/DepthN). Shows each feed fullscreen for debugging.
 - **Tools (one-shot diagnostics)** —
+  - `VERIFY DLSS 100% (NGX proof window)` — arms N presents (default 120,
+    input above it, 30–600) of gameplay, then emits one
+    `DaysGone DLSSCHK check …` line per proof plus a
+    `DaysGone DLSSCHK result=PASS|FAIL …` summary, and shows the verdict
+    in Live Diagnostics. PASS (100%) requires zero FAILs across: `sr_type`
+    is DLSS at the Draw site, slot fired, NGX Draw ok, copied runs
+    ≥90% of attempts, zero capture/RTV/Draw fallbacks, ≤2 resets, ≥80%
+    real MVs, live (changing, non-zero) jitter when the jitter feed is on,
+    depth dims == render dims, fresh color handles, NGX output sampled
+    ≠ its input (non-black, finite, `mad > 1e-4` — a copy path would be
+    bit-identical), and slot coverage ≥50% of presents. Skips are honest
+    non-evidence only (jitter feed off, or output-diff not sampleable on
+    the upscale path). Play in real gameplay and pan slowly while armed;
+    arming in menus correctly FAILs (`attempts=0`).
   - `Audit DLSS inputs` (10 feeds, both paths; `DaysGone AUDIT` lines),
   - `Stats: compute inputs` / `Stats: M7 pixel inputs` (signal min/max/mean),
   - `Log compute TAA u/t dims`, `Dump compute TAA CB0 floats`,
@@ -76,6 +90,15 @@ Test/Development build):
 - `Luma-DaysGone-pass-<src>-<present>.bmp` — one per debug pass
   (t0–t3/u0–u1, caches, M11/M7 feeds; depth saves raw and looks dark).
 - `DaysGone PIC ...` / `DaysGone BUNDLE done ...` lines in `ReShade.log`.
+- `DaysGone DLSSCHK ...` lines (VERIFY DLSS 100% window) — one
+  `check name=<n> status=PASS|FAIL|SKIP …` per proof, then
+  `result=PASS|FAIL pass=… fail=… skip=… presents=… attempts=… runs=…
+  resets=… sr_dlss=… sr_other=… draw_ok=… mad=… sampled=…` in
+  `ReShade.log` (and `Luma-DaysGone-full.log` in Test/Development).
+  `python tools/parse-logs.py <ReShade.log>` prints the DLSSCHK table
+  plus a plain PASS/FAIL verdict (FAIL lists the failing check names) —
+  the offline proof DLSS evaluated instead of falling back to native
+  TAA / a copy.
 - `python tools/parse-logs.py <bundle-dir-or-ReShade.log>` parses a bundle
   (`--frame` / `--full` override the log paths).
 - `scripts/collect-bundle.ps1 -GameDir <game folder>` gathers marker, draws,
